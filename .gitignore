@@ -6,5 +6,8 @@ __pycache__/
 # Áudios pesados (144+ MB — usar Git LFS se precisar versionar)
 voice_refs/
 
+# Estado de runtime: registro personagem -> voz, gerado/atualizado pelo app
+characters.json
+
 # Clone antigo vazio (removido)
 tts-ai-reader/
