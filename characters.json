@@ -1,0 +1,50 @@
+{
+  "Narrador": {
+    "gender": "unknown",
+    "voice": "Damien Black"
+  },
+  "Natsuki": {
+    "gender": "male",
+    "voice": "Kumar Dahl"
+  },
+  "Han": {
+    "gender": "female",
+    "voice": "Szofi Granger"
+  },
+  "Subaru": {
+    "gender": "male",
+    "voice": "Baldur Sanjin"
+  },
+  "Emilia": {
+    "gender": "female",
+    "voice": "Brenda Stern"
+  },
+  "Anastasia": {
+    "gender": "female",
+    "voice": "Lilya Stainthorpe"
+  },
+  "Julius": {
+    "gender": "male",
+    "voice": "Ilkin Urbano"
+  },
+  "Beatrice": {
+    "gender": "female",
+    "voice": "Asya Anara"
+  },
+  "Petra": {
+    "gender": "female",
+    "voice": "Daisy Studious"
+  },
+  "Ram": {
+    "gender": "female",
+    "voice": "Barbora MacLean"
+  },
+  "Shaula": {
+    "gender": "female",
+    "voice": "Nova Hogarth"
+  },
+  "Meili": {
+    "gender": "female",
+    "voice": "Sofia Hellen"
+  }
+}

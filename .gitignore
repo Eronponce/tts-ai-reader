@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Áudios pesados (144+ MB — usar Git LFS se precisar versionar)
+voice_refs/
+
+# Clone antigo vazio (removido)
+tts-ai-reader/

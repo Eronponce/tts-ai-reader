@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <title>Leitor TTS</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <h1>Leitor de capítulos</h1>
+
+  <section id="input-section">
+    <textarea id="text-input" placeholder="Cole o texto do capítulo aqui (texto puro, ou roteiro [PERSONAGENS]/[ROTEIRO] gerado com o TEMPLATE_IA.md para múltiplas vozes)..."></textarea>
+    <div id="engine-row">
+      <span>Motor de voz:</span>
+      <select id="engine-select">
+        <option value="tada">TADA (fiel, multi-vozes)</option>
+        <option value="xtts">XTTS-v2</option>
+        <option value="f5tts">F5-TTS (pt-BR, clonagem)</option>
+      </select>
+    </div>
+    <button id="process-btn">Processar texto</button>
+  </section>
+
+  <section id="reading-section" class="hidden">
+    <p class="hint">Clique em qualquer palavra para começar a narração a partir dali.</p>
+
+    <div id="progress-bar"><div id="progress-fill"></div></div>
+
+    <div id="playback-controls">
+      <button id="pause-btn" disabled>▶ Tocar</button>
+    </div>
+
+    <div id="speed-controls">
+      <span>Velocidade:</span>
+      <button data-speed="0.75">0.75x</button>
+      <button data-speed="1" class="active">1x</button>
+      <button data-speed="1.25">1.25x</button>
+      <button data-speed="1.5">1.5x</button>
+      <button data-speed="1.75">1.75x</button>
+      <button data-speed="2">2x</button>
+    </div>
+
+    <div id="text-container"></div>
+
+    <button id="back-btn">Colar outro texto</button>
+  </section>
+
+  <div id="loading-overlay" class="hidden">
+    <div class="spinner"></div>
+    <p>Gerando o primeiro trecho de áudio...</p>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
