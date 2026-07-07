@@ -8,7 +8,9 @@ import soundfile as sf
 from alignment import align_chunk
 from engines import f5tts_engine, tada_engine, xtts_engine
 
-MAX_CHARS_PER_CHUNK = 250
+# XTTS trunca (e frequentemente corrompe com ruido/"musica") qualquer geracao
+# acima do limite por idioma -- 203 chars para "pt". 180 deixa margem.
+MAX_CHARS_PER_CHUNK = 180
 TRAILING_SILENCE_SECONDS = 0.15
 
 ENGINES = {
@@ -16,9 +18,19 @@ ENGINES = {
     "f5tts": f5tts_engine,
     "tada": tada_engine,
 }
-DEFAULT_ENGINE = "tada"
+DEFAULT_ENGINE = "xtts"
 
-_generation_lock = threading.Lock()
+# Cada motor tem seu proprio lock (nenhum aguenta chamadas concorrentes na
+# mesma instancia), mas o XTTS fica de fora: ele gerencia um pool interno de
+# instancias e aceita ate xtts_engine.POOL_SIZE geracoes simultaneas. O
+# Whisper tem lock separado dentro de alignment.py, entao alinhar o chunk N
+# roda em paralelo com a sintese do chunk N+1.
+_engine_locks = {name: threading.Lock() for name in ENGINES if name != "xtts"}
+
+# Quantos workers de geracao o servidor deve manter: um por instancia do XTTS
+# mais um, para que sempre haja um chunk em alinhamento no Whisper enquanto os
+# outros sintetizam.
+WORKER_COUNT = xtts_engine.POOL_SIZE + 1
 
 
 def warm_up(engine_name: str = DEFAULT_ENGINE):
@@ -83,17 +95,47 @@ def split_into_chunks_with_spans(
     return chunks
 
 
+# Se o Whisper reconheceu menos que essa fracao das palavras do texto no audio
+# gerado, o chunk provavelmente saiu alucinado (ruido, "musica", fala trocada):
+# gera de novo e fica com a melhor tentativa. Sampling e estocastico, entao
+# cada tentativa sai diferente.
+MIN_MATCH_RATIO = 0.6
+MAX_SYNTHESIS_ATTEMPTS = 3
+
+
+def _synthesize(engine_name: str, text: str, voice: str | None):
+    engine = ENGINES[engine_name]
+    lock = _engine_locks.get(engine_name)
+    if lock is None:
+        return engine.synthesize(text, voice=voice)
+    with lock:
+        return engine.synthesize(text, voice=voice)
+
+
 def synthesize_chunk_with_alignment(
     text: str, engine_name: str = DEFAULT_ENGINE, voice: str | None = None
 ) -> tuple[bytes, list[dict]]:
-    engine = ENGINES.get(engine_name, ENGINES[DEFAULT_ENGINE])
+    if engine_name not in ENGINES:
+        engine_name = DEFAULT_ENGINE
 
-    # Only one GPU generation (TTS or Whisper) at a time: several worker threads
-    # may exist momentarily (e.g. right after a seek), but no engine is safe for
-    # concurrent calls.
-    with _generation_lock:
-        audio, sample_rate = engine.synthesize(text, voice=voice)
-        word_spans, trim_time = align_chunk(text, audio, sample_rate)
+    best_ratio = -1.0
+    for attempt in range(1, MAX_SYNTHESIS_ATTEMPTS + 1):
+        audio, sample_rate = _synthesize(engine_name, text, voice)
+        word_spans, trim_time, match_ratio = align_chunk(text, audio, sample_rate)
+
+        if match_ratio is None or match_ratio >= MIN_MATCH_RATIO:
+            break
+        if match_ratio > best_ratio:
+            best_ratio = match_ratio
+            best = (audio, sample_rate, word_spans, trim_time)
+        print(
+            f"[tts] chunk suspeito: whisper reconheceu so {match_ratio:.0%} das "
+            f"palavras (tentativa {attempt}/{MAX_SYNTHESIS_ATTEMPTS}): {text[:60]!r}...",
+            flush=True,
+        )
+    else:
+        # nenhuma tentativa atingiu o minimo: usa a melhor que apareceu
+        audio, sample_rate, word_spans, trim_time = best
 
     trim_samples = int(trim_time * sample_rate)
     if trim_samples < len(audio):

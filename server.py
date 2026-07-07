@@ -1,10 +1,14 @@
 import base64
+import io
 import re
 import threading
 import time
 from contextlib import asynccontextmanager
 
+import numpy as np
+import soundfile as sf
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -12,6 +16,7 @@ from characters import parse_script
 from tts_engine import (
     DEFAULT_ENGINE,
     ENGINES,
+    WORKER_COUNT,
     split_into_chunks_with_spans,
     synthesize_chunk_with_alignment,
     warm_up,
@@ -69,61 +74,89 @@ def _should_pause(state: dict) -> bool:
     return False
 
 
+def _claim_next_locked(state: dict) -> int | None:
+    # Avanca o cursor pulando chunks ja prontos ou em andamento e reivindica o
+    # proximo pendente. Chamado sempre com state_lock em maos.
+    chunks = state["chunks"]
+    i = state["cursor_index"]
+    while i < len(chunks) and chunks[i]["status"] in ("done", "generating"):
+        i += 1
+    state["cursor_index"] = i
+    if i < len(chunks):
+        chunks[i]["status"] = "generating"
+        state["cursor_index"] = i + 1
+        return i
+
+    # Frente de geracao esgotada: volta e preenche chunks que ficaram para
+    # tras (pulados por um seek para frente), para o capitulo inteiro ficar
+    # pronto e o download do audio completo ser possivel.
+    for j, chunk in enumerate(chunks):
+        if chunk["status"] == "not_started":
+            chunk["status"] = "generating"
+            return j
+    return None
+
+
+def _ensure_workers_locked(state: dict):
+    # Mantem ate WORKER_COUNT workers vivos, sem exceder o numero de chunks
+    # pendentes. Chamado sempre com state_lock em maos.
+    pending = sum(1 for c in state["chunks"] if c["status"] == "not_started")
+    target = min(WORKER_COUNT, pending)
+    while state["active_workers"] < target:
+        state["active_workers"] += 1
+        threading.Thread(target=_generation_worker, args=(state,), daemon=True).start()
+
+
 def _generation_worker(state: dict):
-    while True:
-        with state_lock:
-            if state is not narration_state:
-                return
-            if state["stopped"]:
-                return
-            if state["cursor_index"] >= len(state["chunks"]):
-                return
+    # Varios workers rodam em paralelo: cada um reivindica um chunk por vez e
+    # o paralelismo real acontece dentro de tts_engine (pool de instancias do
+    # XTTS + lock separado do Whisper).
+    try:
+        while True:
+            with state_lock:
+                if state is not narration_state or state["stopped"]:
+                    return
 
-            if _should_pause(state):
-                should_wait = True
-            else:
-                index = state["cursor_index"]
-                chunk = state["chunks"][index]
-
-                if chunk["status"] == "done":
-                    state["cursor_index"] += 1
-                    continue
-
-                if chunk["status"] == "generating":
-                    # another worker is already handling this exact chunk
-                    should_wait = True
+                if _should_pause(state):
+                    index = None
                 else:
-                    chunk["status"] = "generating"
-                    my_token = state["generation_token"]
+                    index = _claim_next_locked(state)
+                    if index is None:
+                        return
+                    chunk = state["chunks"][index]
                     text = chunk["text"]
                     chunk_start = chunk["start_char"]
                     chunk_voice = chunk.get("voice")
-                    should_wait = False
 
-        if should_wait:
-            time.sleep(0.5)
-            continue
-
-        audio_bytes, word_spans = synthesize_chunk_with_alignment(
-            text, engine_name=state["engine"], voice=chunk_voice
-        )
-        for span in word_spans:
-            span["start_char"] += chunk_start
-            span["end_char"] += chunk_start
-
-        with state_lock:
-            if state is not narration_state or state["generation_token"] != my_token:
-                # a seek moved on while this chunk was generating: discard the
-                # result and make the chunk available for (re)generation again
-                if state is narration_state and state["chunks"][index]["status"] == "generating":
-                    state["chunks"][index]["status"] = "not_started"
+            if index is None:
+                time.sleep(0.5)
                 continue
 
-            chunk_ref = state["chunks"][index]
-            chunk_ref["audio_bytes"] = audio_bytes
-            chunk_ref["word_spans"] = word_spans
-            chunk_ref["status"] = "done"
-            state["cursor_index"] = index + 1
+            try:
+                audio_bytes, word_spans = synthesize_chunk_with_alignment(
+                    text, engine_name=state["engine"], voice=chunk_voice
+                )
+            except Exception as exc:
+                print(f"[worker] erro gerando chunk {index}: {exc}", flush=True)
+                with state_lock:
+                    if state is narration_state and state["chunks"][index]["status"] == "generating":
+                        state["chunks"][index]["status"] = "not_started"
+                        state["cursor_index"] = min(state["cursor_index"], index)
+                time.sleep(1.0)
+                continue
+
+            for span in word_spans:
+                span["start_char"] += chunk_start
+                span["end_char"] += chunk_start
+
+            with state_lock:
+                chunk_ref = state["chunks"][index]
+                chunk_ref["audio_bytes"] = audio_bytes
+                chunk_ref["word_spans"] = word_spans
+                chunk_ref["status"] = "done"
+    finally:
+        with state_lock:
+            state["active_workers"] -= 1
 
 
 @app.post("/api/split")
@@ -165,17 +198,16 @@ def split_text(req: SplitRequest):
             for chunk_text, start, end, voice in chunk_spans
         ],
         "cursor_index": 0,
-        "generation_token": 0,
         "engine": engine,
         "playback_index": 0,
         "last_heartbeat": time.time(),
         "stopped": False,
+        "active_workers": 0,
     }
 
     with state_lock:
         narration_state = new_state
-
-    threading.Thread(target=_generation_worker, args=(new_state,), daemon=True).start()
+        _ensure_workers_locked(new_state)
 
     return {"full_text": full_text, "engine": engine}
 
@@ -204,13 +236,14 @@ def seek(req: SeekRequest):
         chunk = state["chunks"][target]
         if chunk["status"] == "done":
             return {"chunk_index": target, "ready": True}
-        if chunk["status"] == "generating" and target == state["cursor_index"]:
-            return {"chunk_index": target, "ready": False}
 
-        state["generation_token"] += 1
-        state["cursor_index"] = target
+        # Redireciona a frente de geracao para o alvo. Chunks ja em andamento
+        # em outros workers seguem ate o fim e sao aproveitados (nao da para
+        # cancelar a geracao na GPU de qualquer forma).
+        if chunk["status"] == "not_started":
+            state["cursor_index"] = target
+        _ensure_workers_locked(state)
 
-    threading.Thread(target=_generation_worker, args=(state,), daemon=True).start()
     return {"chunk_index": target, "ready": False}
 
 
@@ -244,6 +277,54 @@ def stop():
         if state is not None:
             state["stopped"] = True
     return {"ok": True}
+
+
+@app.get("/api/download")
+def download_full_audio(format: str = "mp3"):
+    if format not in ("mp3", "wav"):
+        raise HTTPException(400, "Formato deve ser 'mp3' ou 'wav'")
+
+    with state_lock:
+        state = narration_state
+        if state is None or not state["chunks"]:
+            raise HTTPException(404, "Nenhum texto processado ainda")
+        done = sum(1 for c in state["chunks"] if c["status"] == "done")
+        total = len(state["chunks"])
+        if done < total:
+            raise HTTPException(409, f"Áudio ainda incompleto ({done}/{total} trechos prontos)")
+        # audio_bytes é imutável depois que o chunk fica "done", então dá para
+        # decodificar fora do lock sem risco.
+        audio_parts = [c["audio_bytes"] for c in state["chunks"]]
+
+    segments = []
+    sample_rate = None
+    for part in audio_parts:
+        data, sr = sf.read(io.BytesIO(part), dtype="float32")
+        if sample_rate is None:
+            sample_rate = sr
+        elif sr != sample_rate:
+            # Não deve acontecer (uma sessão usa uma engine só), mas se alguma
+            # voz vier com sample rate diferente, reamostra para o da sessão.
+            resampled_len = int(len(data) * sample_rate / sr)
+            data = np.interp(
+                np.linspace(0, len(data) - 1, resampled_len),
+                np.arange(len(data)),
+                data,
+            ).astype(np.float32)
+        segments.append(data)
+
+    buffer = io.BytesIO()
+    if format == "mp3":
+        sf.write(buffer, np.concatenate(segments), sample_rate, format="MP3")
+        media_type = "audio/mpeg"
+    else:
+        sf.write(buffer, np.concatenate(segments), sample_rate, format="WAV", subtype="PCM_16")
+        media_type = "audio/wav"
+    return Response(
+        content=buffer.getvalue(),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="narracao_completa.{format}"'},
+    )
 
 
 @app.get("/api/chunk/{index}/status")

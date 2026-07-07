@@ -65,6 +65,11 @@ button:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 button.active {
   background: var(--accent);
   color: white;

@@ -1,11 +1,11 @@
 import re
 import string
+import threading
 from difflib import SequenceMatcher
 
 import librosa
 import numpy as np
 import torch
-import whisper
 
 WHISPER_SAMPLE_RATE = 16000
 MIN_WORDS_FOR_WHISPER = 3
@@ -14,15 +14,53 @@ TRAILING_HALLUCINATION_GAP = 0.2
 TRIM_BUFFER_SECONDS = 0.2
 
 _whisper_model = None
+_using_faster_whisper = False
+# O Whisper tem seu proprio lock (em vez de compartilhar o lock dos motores de
+# TTS) para que a transcricao do chunk N rode em paralelo com a sintese do
+# chunk N+1 na GPU.
+_whisper_lock = threading.Lock()
 _PUNCT_STRIP = str.maketrans("", "", string.punctuation)
 
 
 def load_whisper_model():
-    global _whisper_model
+    global _whisper_model, _using_faster_whisper
     if _whisper_model is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        _whisper_model = whisper.load_model("small", device=device)
+        try:
+            # faster-whisper (CTranslate2): ~4x mais rapido que o openai-whisper
+            # na GPU com fp16, mesma acuracia.
+            from faster_whisper import WhisperModel
+
+            compute_type = "float16" if device == "cuda" else "int8"
+            _whisper_model = WhisperModel("small", device=device, compute_type=compute_type)
+            _using_faster_whisper = True
+            print("[alignment] usando faster-whisper (CTranslate2)", flush=True)
+        except ImportError:
+            import whisper
+
+            _whisper_model = whisper.load_model("small", device=device)
+            _using_faster_whisper = False
+            print("[alignment] faster-whisper indisponivel, usando openai-whisper", flush=True)
     return _whisper_model
+
+
+def _transcribe_words(audio_16k: np.ndarray) -> list[tuple[str, float, float]]:
+    with _whisper_lock:
+        model = load_whisper_model()
+        if _using_faster_whisper:
+            segments, _info = model.transcribe(audio_16k, language="pt", word_timestamps=True)
+            # segments e um generator: precisa ser consumido dentro do lock
+            return [
+                (w.word.strip(), w.start, w.end)
+                for seg in segments
+                for w in (seg.words or [])
+            ]
+        result = model.transcribe(audio_16k, language="pt", word_timestamps=True)
+        return [
+            (w["word"].strip(), w["start"], w["end"])
+            for seg in result.get("segments", [])
+            for w in seg.get("words", [])
+        ]
 
 
 def _normalize(word: str) -> str:
@@ -121,28 +159,28 @@ def _trailing_trim_time(
     return min(duration, last_anchor_end + TRIM_BUFFER_SECONDS)
 
 
-def align_chunk(chunk_text: str, audio: np.ndarray, sample_rate: int) -> tuple[list[dict], float]:
+def align_chunk(chunk_text: str, audio: np.ndarray, sample_rate: int) -> tuple[list[dict], float, float | None]:
+    """Alinha o texto com o audio via Whisper.
+
+    Retorna (word_spans, trim_time, match_ratio). match_ratio e a fracao de
+    palavras do texto que o Whisper reconheceu no audio (0.0 a 1.0) -- serve de
+    medida de qualidade da sintese: audio alucinado/com ruido transcreve mal.
+    E None quando o chunk e curto demais para rodar o Whisper.
+    """
     source_words = _tokenize_with_spans(chunk_text)
     duration = len(audio) / sample_rate
 
     if not source_words:
-        return [], duration
+        return [], duration, None
 
     if len(source_words) <= MIN_WORDS_FOR_WHISPER or duration < MIN_DURATION_FOR_WHISPER:
-        return _proportional_spans(source_words, duration), duration
+        return _proportional_spans(source_words, duration), duration, None
 
     audio_16k = librosa.resample(audio, orig_sr=sample_rate, target_sr=WHISPER_SAMPLE_RATE)
-    model = load_whisper_model()
-    result = model.transcribe(audio_16k, language="pt", word_timestamps=True)
-
-    whisper_words = [
-        (w["word"].strip(), w["start"], w["end"])
-        for seg in result.get("segments", [])
-        for w in seg.get("words", [])
-    ]
+    whisper_words = _transcribe_words(audio_16k)
 
     if not whisper_words:
-        return _proportional_spans(source_words, duration), duration
+        return _proportional_spans(source_words, duration), duration, 0.0
 
     source_norm = [_normalize(w[0]) for w in source_words]
     whisper_norm = [_normalize(w[0]) for w in whisper_words]
@@ -158,8 +196,9 @@ def align_chunk(chunk_text: str, audio: np.ndarray, sample_rate: int) -> tuple[l
             anchor_whisper_idx[si] = wi
 
     if not anchors:
-        return _proportional_spans(source_words, duration), duration
+        return _proportional_spans(source_words, duration), duration, 0.0
 
     spans = _interpolate(source_words, anchors, duration)
     trim_time = _trailing_trim_time(source_words, whisper_words, anchors, anchor_whisper_idx, duration)
-    return spans, trim_time
+    match_ratio = len(anchors) / len(source_words)
+    return spans, trim_time, match_ratio

@@ -8,6 +8,7 @@ const progressFill = document.getElementById("progress-fill");
 const speedControls = document.getElementById("speed-controls");
 const loadingOverlay = document.getElementById("loading-overlay");
 const pauseBtn = document.getElementById("pause-btn");
+const downloadBtn = document.getElementById("download-btn");
 const engineSelect = document.getElementById("engine-select");
 
 // Two <audio> elements, ping-ponged: while one plays, the other preloads the
@@ -56,6 +57,7 @@ function startHeartbeat() {
         document.querySelector("#reading-section .hint").textContent =
           `${hintPrefix} — ${status} — clique em qualquer palavra para ouvir a partir dali.`;
       }
+      downloadBtn.disabled = !(p.total > 0 && p.done >= p.total);
     } catch (e) {}
   }, 3000);
 }
@@ -95,6 +97,7 @@ processBtn.addEventListener("click", async () => {
   playbackToken += 1;
   isFirstPlaybackOfSession = true;
   chunkCache.clear();
+  downloadBtn.disabled = true;
   renderText(data.full_text);
 
   if (data.engine) {
@@ -284,6 +287,12 @@ function updatePauseButton() {
 }
 
 pauseBtn.addEventListener("click", togglePause);
+
+// O download é servido pelo backend com Content-Disposition: attachment, então
+// navegar para a URL baixa o arquivo sem sair da página.
+downloadBtn.addEventListener("click", () => {
+  window.location.href = "/api/download?format=mp3";
+});
 
 function stopPlayback() {
   activeAudio.onended = null;
